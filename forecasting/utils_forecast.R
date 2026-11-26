@@ -18,7 +18,7 @@
 # recomendado do R base). Se faltar algum aqui, quase sempre e a sessao
 # apontando para um `.libPaths()` diferente do que roda o app.
 local({
-  req   <- c("DBI", "duckdb", "dplyr", "forecast", "mgcv", "lubridate")
+  req   <- c("DBI", "duckdb", "dplyr", "forecast", "mgcv", "lubridate", "zoo")
   falta <- req[!vapply(req, requireNamespace, logical(1), quietly = TRUE)]
   if (length(falta)) {
     stop(
@@ -73,6 +73,41 @@ FC_MC_SIM          <- 1500L # simulacoes Monte Carlo para o IP do M2
 # notificado ate agora, E Tipo "previsto", a reestimativa do ensemble) - da
 # pra comparar os dois no grafico.
 FC_SEMANAS_RECENTES <- 4L
+
+# Janela (semanas) da media movel CENTRADA (zoo) aplicada a serie de TREINO,
+# por nivel do recorte - MESMOS valores de MM_CANAL_POR_NIVEL do diagrama de
+# controle (R/mod_diagrama_controle.R). Tira o artefato do recesso de fim de
+# ano (SE 52 sub-notificada, SE 01 com o represamento, SE 53 nos anos longos)
+# que, na serie bruta, os modelos sazonais (GAM ciclico, SARIMA com diferenca
+# lag 52, Fourier, STL) aprendiam como um salto "do nada" na virada do ano.
+FC_MM_POR_NIVEL <- c(brasil = 3L, uf = 3L, municipio = 5L)
+
+# Versao da preparacao/ajuste dos modelos. Gravada nos fits em cache por
+# train_models.R; get_dengue_forecast() so reaproveita o cache se bater.
+# INCREMENTE sempre que mudar algo que altere o AJUSTE (dados, features,
+# formula) - senao fits velhos com o mesmo n_treino continuam sendo usados.
+FC_VERSAO_MODELOS <- "2026-11-24"   # mm centrada + clima corrigido + SE 53 -> 52
+
+fc_janela_mm <- function(nivel) {
+  k <- unname(FC_MM_POR_NIVEL[nivel %||% "brasil"])
+  if (length(k) != 1L || is.na(k)) 3L else as.integer(k)
+}
+
+#' Suaviza `casos` (alvo dos modelos) por media movel centrada de `k` semanas.
+#'
+#' O valor bruto fica em `casos_bruto` (usado como "observado" no backtest e
+#' na saida). `partial = TRUE`: nas pontas a janela encolhe em vez de virar NA,
+#' entao a ultima semana de treino continua existindo (media das semanas que
+#' a janela alcanca). DEVE ser chamada DEPOIS do corte de treino - aplicada
+#' na serie inteira, a janela centrada puxaria semanas posteriores ao corte
+#' (vazamento no backtest; semanas ainda incompletas na previsao ao vivo).
+fc_suavizar <- function(d, k) {
+  d$casos_bruto <- d$casos_bruto %||% d$casos
+  if (is.null(k) || is.na(k) || k <= 1L) return(d)
+  d$casos <- round(zoo::rollapply(d$casos_bruto, width = k, FUN = mean,
+                                  partial = TRUE, align = "center"))
+  d
+}
 
 # ---------------------------------------------------------- ano sanitario -----
 # Identico a global.R: a temporada comeca na SE 27 e fecha na SE 26 do ano
@@ -139,15 +174,18 @@ fc_horizon_fim_temporada <- function(ultima_data, referencia = ultima_data,
 #' chamada ao vivo pediria, senao get_dengue_forecast() teria que descartar
 #' o cache e reajustar (ver fc_cache_key() e a secao 8 do README-FORECAST.md).
 #'
-#' @return `d_obs` cortado (`d_fit`). Se ficar curto demais (< 160 semanas),
-#'   devolve `d_obs` inteiro (fallback - serie curta demais pra folga).
-fc_corte_treino <- function(d_obs, n_recentes = FC_SEMANAS_RECENTES) {
+#' @param k_mm janela da media movel centrada aplicada ao alvo `casos` DEPOIS
+#'   do corte (ver fc_suavizar()); 1 desliga.
+#' @return `d_obs` cortado e suavizado (`d_fit`, com `casos_bruto`). Se ficar
+#'   curto demais (< 160 semanas), usa `d_obs` inteiro (fallback).
+fc_corte_treino <- function(d_obs, n_recentes = FC_SEMANAS_RECENTES,
+                            k_mm = fc_janela_mm("brasil")) {
   n_recentes <- as.integer(n_recentes)
   ultima_disponivel <- d_obs$data_ini_se[nrow(d_obs)]
   corte <- ultima_disponivel - 7L * n_recentes
   d_fit <- d_obs[d_obs$data_ini_se <= corte, , drop = FALSE]
   if (nrow(d_fit) < 160L) d_fit <- d_obs
-  d_fit
+  fc_suavizar(d_fit, k_mm)
 }
 
 # ------------------------------------------------- cache de artefatos .rds ----
@@ -311,7 +349,20 @@ fc_cache_key <- function(geo) {
 #' Clima e agregado por MEDIA PONDERADA pela populacao (somar temperatura entre
 #' municipios nao faz sentido); casos/pop somam. No nivel municipal a media
 #' ponderada colapsa no proprio valor.
+#'
+#' O denominador da media e a populacao SO dos municipios que TEM clima
+#' naquela semana. Antes era sum(pop) de todos: no dengue_ride, em semanas em que so 2 dos 34
+#' municipios da RIDE tinham clima (ex.: SE 46-47/2017, SE 50-51/2018) a
+#' "temperatura media" saia 0,5 grau e a umidade 1%, contaminando o ajuste do
+#' GAM/RF e a climatologia da previsao. Semana com clima cobrindo menos de
+#' FC_COBERTURA_CLIMA da populacao do recorte vira NA (fc_prepare() interpola).
+FC_COBERTURA_CLIMA <- 0.5
+
 fc_query_serie <- function(con, where_sql) {
+  media_clima <- function(col) sprintf(
+    "CASE WHEN sum(CASE WHEN %1$s IS NOT NULL THEN pop END) >= %2$s * sum(pop)
+          THEN sum(%1$s * pop) / nullif(sum(CASE WHEN %1$s IS NOT NULL THEN pop END), 0)
+     END", col, FC_COBERTURA_CLIMA)
   sql <- sprintf("
     SELECT
       data_ini_se,
@@ -319,12 +370,12 @@ fc_query_serie <- function(con, where_sql) {
       sum(casos)                                 AS casos,
       sum(casos_est)                             AS casos_est,
       sum(pop)                                   AS pop,
-      sum(tempmed * pop) / nullif(sum(pop), 0)   AS tempmed,
-      sum(umidmed * pop) / nullif(sum(pop), 0)   AS umidmed
+      %s AS tempmed,
+      %s AS umidmed
     FROM dengue
     WHERE %s
     GROUP BY data_ini_se
-    ORDER BY data_ini_se", where_sql)
+    ORDER BY data_ini_se", media_clima("tempmed"), media_clima("umidmed"), where_sql)
 
   d <- DBI::dbGetQuery(con, sql)
   d$data_ini_se <- as.Date(d$data_ini_se)
@@ -469,6 +520,13 @@ predict_fc_sarima <- function(obj, d, h = FC_HORIZON_DEFAULT, level = FC_PI_LEVE
        upper = .fc_clamp(f$upper[, 1]))
 }
 
+#' Semana usada como preditor SAZONAL (GAM e RF): a SE 53 conta como SE 52,
+#' mesma regra de dobrar_semana_53() no painel. So existe em 2 anos do treino
+#' (2020, 2025); com ela no ciclo, o spline ciclico do GAM tinha um trecho
+#' 52 -> 53 -> 01 apoiado em 2 pontos e "dobrava" ali, gerando um degrau na
+#' SE 01 da previsao.
+.fc_semana_ciclo <- function(semana) pmin(as.integer(semana), 52L)
+
 # ---- M2: GAM Binomial Negativa, offset populacional -------------------------
 # casos ~ sazonalidade ciclica(SE) + tendencia lenta(t) + clima e casos
 #         defasados(4 sem) + offset(log pop),  family = nb()
@@ -477,6 +535,7 @@ fit_fc_m2 <- function(d, lag = FC_LAG) {
   req <- c("casos", "pop", "semana", "t", "tempmed_l", "umidmed_l", "casos_l")
   df <- df[stats::complete.cases(df[, req]) & df$pop > 0, , drop = FALSE]
   if (nrow(df) < 104) stop("Serie curta demais para o M2 (GAM): ", nrow(df), " semanas.", call. = FALSE)
+  df$semana <- .fc_semana_ciclo(df$semana)
 
   k_sem <- min(20L, max(5L, length(unique(df$semana)) - 1L))
   k_c   <- min(10L, max(4L, length(unique(df$casos_l)) - 1L))
@@ -488,23 +547,24 @@ fit_fc_m2 <- function(d, lag = FC_LAG) {
             s(casos_l,   bs = "cr", k = k_c) +
             offset(log(pop)),
     family = mgcv::nb(), data = df, method = "REML",
-    knots  = list(semana = c(0.5, 53.5))
+    knots  = list(semana = c(0.5, 52.5))   # ciclo fecha 52 -> 01 (sem SE 53)
   )
   structure(list(fit = fit, lag = lag), class = "fc_m2")
 }
+#' Para h > lag, clima e casos defasados vem da climatologia da semana
+#' (.fc_clima_futuro) em vez de repetir o ultimo valor observado.
 predict_fc_m2 <- function(obj, d, h = FC_HORIZON_DEFAULT, level = FC_PI_LEVEL, nsim = FC_MC_SIM) {
   fit <- obj$fit; lag <- obj$lag
   n   <- nrow(d)
   fdate <- d$data_ini_se[n] + 7L * seq_len(h)
-  li  <- pmax(pmin(n + seq_len(h) - lag, n), 1L)   # indice do valor defasado
 
   nd <- data.frame(
-    semana    = as.integer(lubridate::epiweek(fdate)),
+    semana    = .fc_semana_ciclo(lubridate::epiweek(fdate)),
     t         = n + seq_len(h),
     pop       = d$pop[n],
-    tempmed_l = d$tempmed[li],
-    umidmed_l = d$umidmed[li],
-    casos_l   = d$casos[li]
+    tempmed_l = .fc_clima_futuro(d, "tempmed", h, lag),
+    umidmed_l = .fc_clima_futuro(d, "umidmed", h, lag),
+    casos_l   = .fc_clima_futuro(d, "casos",   h, lag, FUN = stats::median)
   )
   pr  <- predict(fit, newdata = nd, type = "link", se.fit = TRUE)  # inclui o offset
   th  <- fit$family$getTheta(TRUE)                                  # theta da NB
@@ -542,6 +602,7 @@ fit_fc_rf <- function(d, lag = FC_LAG) {
   df  <- df[stats::complete.cases(df[, req]) & df$pop > 0, , drop = FALSE]
   if (nrow(df) < 104) stop("Serie curta demais para o RF: ", nrow(df), " semanas.", call. = FALSE)
   df$inc_l <- df$casos_l / df$pop * 1e5
+  df$semana <- .fc_semana_ciclo(df$semana)
   fit <- ranger::ranger(
     casos ~ semana + t + pop + tempmed_l + umidmed_l + casos_l + inc_l,
     data = df, num.trees = 500L, quantreg = TRUE,
@@ -549,17 +610,41 @@ fit_fc_rf <- function(d, lag = FC_LAG) {
   )
   structure(list(fit = fit, lag = lag), class = "fc_rf")
 }
+#' Preditor defasado para as semanas futuras (GAM e RF): valor OBSERVADO
+#' enquanto a defasagem ainda cai dentro da serie (h <= lag); depois,
+#' CLIMATOLOGIA da semana epidemiologica no treino - media para clima,
+#' MEDIANA para casos (a media seria dominada por uma epidemia como a de
+#' 2023/24). Antes o ultimo valor observado era repetido ate o fim do
+#' horizonte: com o corte em junho, os modelos "viam" seca, frio e casos de
+#' entressafra o ano inteiro e nao enxergavam a temporada de chuvas.
+#' (Previsao recursiva - realimentar os casos previstos - foi testada e
+#' descartada: com s(casos_l) dominante, cada bloco de 4 semanas herdava um
+#' nivel um pouco menor e a curva do GAM encolhia para ~1/4 da mediana.)
+.fc_clima_futuro <- function(d, col, h, lag, FUN = mean) {
+  n   <- nrow(d)
+  li  <- n + seq_len(h) - lag                         # indice do valor defasado
+  sem <- as.integer(lubridate::epiweek(d$data_ini_se[n] + 7L * (seq_len(h) - lag)))
+  clim <- tapply(d[[col]], d$semana, FUN, na.rm = TRUE)
+  v <- unname(clim[as.character(sem)])
+  v[is.na(v)] <- unname(clim["52"])                   # SE 53 sem historico -> SE 52
+  obs <- li >= 1L & li <= n
+  v[obs] <- d[[col]][li[obs]]
+  v
+}
+
+#' Para h > lag, clima e casos defasados vem da climatologia da semana
+#' (.fc_clima_futuro), como no GAM. Antes o ultimo valor observado era
+#' repetido e a curva ficava praticamente plana ate a SE 26.
 predict_fc_rf <- function(obj, d, h = FC_HORIZON_DEFAULT, level = FC_PI_LEVEL) {
   fit <- obj$fit; lag <- obj$lag; n <- nrow(d)
   fdate <- d$data_ini_se[n] + 7L * seq_len(h)
-  li    <- pmax(pmin(n + seq_len(h) - lag, n), 1L)
   nd <- data.frame(
-    semana    = as.integer(lubridate::epiweek(fdate)),
+    semana    = .fc_semana_ciclo(lubridate::epiweek(fdate)),
     t         = n + seq_len(h),
     pop       = d$pop[n],
-    tempmed_l = d$tempmed[li],
-    umidmed_l = d$umidmed[li],
-    casos_l   = d$casos[li]
+    tempmed_l = .fc_clima_futuro(d, "tempmed", h, lag),
+    umidmed_l = .fc_clima_futuro(d, "umidmed", h, lag),
+    casos_l   = .fc_clima_futuro(d, "casos",   h, lag, FUN = stats::median)
   )
   nd$inc_l <- nd$casos_l / nd$pop * 1e5
   a  <- (1 - level / 100) / 2
@@ -711,8 +796,10 @@ fc_escala_sazonal <- function(y, periodo = 52L) {
 #' Para cada origem `o`, treina em 1:o e preve o+1..o+h, para TODOS os modelos
 #' do registro FC_MODELOS. Devolve um data.frame longo: origem, h, modelo,
 #' classe, obs, pred, lower, upper.
+#' Os modelos treinam na serie SUAVIZADA (fc_suavizar() aplicada a cada janela
+#' de treino, sem vazar o teste), mas sao avaliados contra o observado BRUTO.
 fc_backtest <- function(d, h = FC_HORIZON_DEFAULT, n_origens = 24L, min_treino = 156L,
-                        verbose = TRUE) {
+                        verbose = TRUE, k_mm = fc_janela_mm("brasil")) {
   n <- nrow(d)
   primeira <- max(min_treino, n - h - n_origens + 1L)
   origens  <- seq.int(primeira, n - h)
@@ -721,7 +808,7 @@ fc_backtest <- function(d, h = FC_HORIZON_DEFAULT, n_origens = 24L, min_treino =
   linhas <- vector("list", length(origens))
   for (k in seq_along(origens)) {
     o  <- origens[k]
-    tr <- d[seq_len(o), , drop = FALSE]
+    tr <- fc_suavizar(d[seq_len(o), , drop = FALSE], k_mm)
     te <- d[o + seq_len(h), , drop = FALSE]
 
     pr <- lapply(names(FC_MODELOS), function(mk) {
@@ -840,9 +927,9 @@ fc_consolidar_backtest <- function(bt, d, h = FC_HORIZON_DEFAULT) {
 # 7. SAIDA  (ano sanitario: rotulos + dobra da SE 53)
 # ============================================================================
 
-#' Dobra a SE 53 nas semanas vizinhas da MESMA temporada e do MESMO tipo
-#' (observado/previsto), como global.R::dobrar_semana_53(). Metade dos valores
-#' vai para a SE 52, metade para a SE 1.
+#' Funde a SE 53 na SE 52 da MESMA temporada e do MESMO tipo
+#' (observado/previsto), como global.R::dobrar_semana_53(): a SE 52 vira a
+#' MEDIA de SE 52 e SE 53; a SE 1 nao e tocada (escala semanal preservada).
 fc_dobrar_semana_53 <- function(d, colunas) {
   com53 <- d[d$Semana_Epi == 53L, , drop = FALSE]
   if (!nrow(com53)) return(d)
@@ -851,13 +938,12 @@ fc_dobrar_semana_53 <- function(d, colunas) {
   for (i in seq_len(nrow(com53))) {
     l <- com53[i, ]
     i52 <- which(d$Ano_Sanitario == l$Ano_Sanitario & d$Semana_Epi == 52L & d$Tipo == l$Tipo)
-    i1  <- which(d$Ano_Sanitario == l$Ano_Sanitario & d$Semana_Epi ==  1L & d$Tipo == l$Tipo)
-    if (!length(i52) && !length(i1)) { d <- rbind(d, l); next }   # vizinhas ausentes: mantem
+    if (!length(i52)) { d <- rbind(d, l); next }   # SE 52 ausente: mantem a 53
     for (col in colunas) {
-      m <- l[[col]] / 2
-      if (is.na(m)) next
-      if (length(i52)) d[[col]][i52] <- sum(d[[col]][i52], m, na.rm = TRUE)
-      if (length(i1))  d[[col]][i1]  <- sum(d[[col]][i1],  m, na.rm = TRUE)
+      v53 <- l[[col]]
+      if (is.na(v53)) next
+      v52 <- d[[col]][i52]
+      d[[col]][i52] <- if (all(is.na(v52))) v53 else mean(c(v52, v53), na.rm = TRUE)
     }
   }
   d

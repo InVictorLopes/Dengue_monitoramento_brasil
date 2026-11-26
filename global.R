@@ -233,7 +233,7 @@ rotulo_ano_sanitario <- function(ano_san) {
 
 # Ordem de exibicao das semanas no eixo dos graficos por temporada: comeca em
 # 27 e fecha em 1..26 - sempre 52 semanas. A semana 53 (existe so em alguns
-# anos) NAO vira categoria propria: e dobrada metade em 52, metade em 1 antes
+# anos) NAO vira categoria propria: e fundida na 52 (media 52/53) antes
 # de chegar aqui (ver dobrar_semana_53() abaixo), porque raramente tem anos
 # de referencia suficientes pra formar uma estatistica propria (quartil,
 # mediana) e apareceria como um buraco isolado no meio do grafico.
@@ -242,36 +242,40 @@ NIVEIS_SEMANA_SANITARIA <- c(
   seq(1L, SEMANA_CORTE_SANITARIA - 1L)
 )
 
-#' Dobra a semana epidemiologica 53 nas semanas vizinhas da MESMA temporada.
+#' Funde a semana epidemiologica 53 na semana 52 da MESMA temporada (MEDIA).
 #'
-#' A semana 53 so existe em anos "longos" do calendario ISO, entao raramente
-#' tem anos de referencia suficientes pra formar uma estatistica propria.
-#' Em vez de virar categoria propria no eixo, ela e DOBRADA: metade do valor
-#' de cada coluna em `colunas` vai pra semana 52, a outra metade pra semana 1
-#' - ambas da MESMA temporada (ano_san), ja que a semana 1 pertence ao ano
-#' sanitario que comecou na semana 27 anterior. O resultado e que toda
+#' A semana 53 so existe em anos "longos" do calendario epidemiologico, entao
+#' raramente tem anos de referencia suficientes pra formar uma estatistica
+#' propria. Em vez de virar categoria propria no eixo, ela e FUNDIDA na
+#' semana 52: o valor de cada coluna em `colunas` na SE 52 passa a ser a
+#' MEDIA de SE 52 e SE 53. A SE 1 nao e tocada. O resultado e que toda
 #' temporada, tenha ela 52 ou 53 semanas de calendario, ocupa exatamente 52
-#' posicoes no eixo.
+#' posicoes no eixo - e continua em escala SEMANAL.
+#'
+#' Por que media e nao soma: a regra anterior somava metade da SE 53 na SE 52
+#' e metade na SE 1. Como cada ponto e um valor de UMA semana, isso inflava as
+#' duas vizinhas em ~50% e criava um degrau artificial (52 e 01 altas, queda
+#' brusca na 02) justamente nas temporadas com SE 53 (2020/21, 2025/26).
 #'
 #' @param d `data.frame` com colunas `semana`, `ano_san` e as colunas listadas
 #'   em `colunas`.
-#' @param colunas nomes das colunas numericas a dobrar (ex.: c("inc",
+#' @param colunas nomes das colunas numericas a fundir (ex.: c("inc",
 #'   "inc_nowcast"), ou c("casos", "casos_est")).
 dobrar_semana_53 <- function(d, colunas) {
   com_53 <- d[d$semana == 53L, , drop = FALSE]
   d <- d[d$semana != 53L, , drop = FALSE]
   if (!nrow(com_53)) return(d)
-  
+
   for (i in seq_len(nrow(com_53))) {
     linha <- com_53[i, ]
     idx52 <- which(d$ano_san == linha$ano_san & d$semana == 52L)
-    idx1  <- which(d$ano_san == linha$ano_san & d$semana == 1L)
-    
+    if (!length(idx52)) next
+
     for (col in colunas) {
-      metade <- linha[[col]] / 2
-      if (is.na(metade)) next
-      if (length(idx52)) d[[col]][idx52] <- sum(d[[col]][idx52], metade, na.rm = TRUE)
-      if (length(idx1))  d[[col]][idx1]  <- sum(d[[col]][idx1],  metade, na.rm = TRUE)
+      v53 <- linha[[col]]
+      if (is.na(v53)) next
+      v52 <- d[[col]][idx52]
+      d[[col]][idx52] <- if (all(is.na(v52))) v53 else mean(c(v52, v53), na.rm = TRUE)
     }
   }
   d
@@ -334,6 +338,9 @@ SERIE_UFS <- tbl_dengue() |>
   dplyr::summarise(
     se      = max(se, na.rm = TRUE),
     casos   = sum(casos, na.rm = TRUE),
+    # Nowcast do InfoDengue (corrige o atraso de notificacao das ultimas
+    # semanas). Usado na projecao das semanas futuras do mapa de quadrantes.
+    casos_est = sum(casos_est, na.rm = TRUE),
     pop     = sum(pop, na.rm = TRUE),
     rt_num  = sum(rt * casos, na.rm = TRUE),
     rt_peso = sum(dplyr::if_else(!is.na(rt), casos, 0L), na.rm = TRUE),
@@ -347,6 +354,7 @@ SERIE_UFS <- tbl_dengue() |>
     ano    = se %/% 100L,
     semana = se %%  100L,
     casos  = as.numeric(casos),
+    casos_est = dplyr::coalesce(as.numeric(casos_est), casos),
     pop    = as.numeric(pop),
     rt     = dplyr::if_else(rt_peso > 0, as.numeric(rt_num) / as.numeric(rt_peso), NA_real_)
   ) |>
@@ -354,7 +362,7 @@ SERIE_UFS <- tbl_dengue() |>
                                     municipio_nome = uf_nome, sigla = uf_sigla),
                    by = "municipio_geocodigo") |>
   dplyr::select(municipio_geocodigo, municipio_nome, sigla, data_ini_se, se, ano, semana,
-                casos, pop, rt) |>
+                casos, casos_est, pop, rt) |>
   dplyr::arrange(municipio_geocodigo, data_ini_se)
 
 .cache_serie_uf <- new.env(parent = emptyenv())
@@ -370,6 +378,7 @@ serie_municipios_uf <- function(uf) {
     dplyr::summarise(
       se    = max(se, na.rm = TRUE),
       casos = sum(casos, na.rm = TRUE),
+      casos_est = sum(casos_est, na.rm = TRUE),
       pop   = max(pop, na.rm = TRUE),
       rt    = max(rt, na.rm = TRUE),
       .groups = "drop"
@@ -382,6 +391,7 @@ serie_municipios_uf <- function(uf) {
       ano    = se %/% 100L,
       semana = se %%  100L,
       casos  = as.numeric(casos),
+      casos_est = dplyr::coalesce(as.numeric(casos_est), casos),
       pop    = as.numeric(pop),
       rt     = as.numeric(rt)
     ) |>

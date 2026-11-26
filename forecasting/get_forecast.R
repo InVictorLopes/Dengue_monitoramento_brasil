@@ -101,8 +101,8 @@ if (!exists("fc_connect", mode = "function")) {
 #'   (global + por classe), `data_atual`, `horizon`, `modelo_cache`.
 #'
 #'   Regra do Ano Sanitario: linhas rotuladas por temporada (SE 27 -> SE 26) e
-#'   ordenaveis nesse eixo via `Ano_Sanitario` + `Semana_Epi`; a SE 53 e dobrada
-#'   nas vizinhas (SE 52 / SE 1) da mesma temporada, como no restante do painel.
+#'   ordenaveis nesse eixo via `Ano_Sanitario` + `Semana_Epi`; a SE 53 e fundida
+#'   na SE 52 da mesma temporada (media 52/53), como no restante do painel.
 get_dengue_forecast <- function(location_id   = NULL,
                                 data_atual    = Sys.Date(),
                                 horizon       = NULL,
@@ -161,7 +161,10 @@ get_dengue_forecast <- function(location_id   = NULL,
   # independente da distancia entre data_atual e o dado mais recente.
   n_recentes        <- as.integer(semanas_recentes %||% FC_SEMANAS_RECENTES)
   ultima_disponivel <- d_obs$data_ini_se[nrow(d_obs)]
-  d_fit             <- fc_corte_treino(d_obs, n_recentes)   # ver utils_forecast.R
+  # d_fit$casos vem SUAVIZADO (media movel centrada, ver fc_suavizar()); o
+  # observado que vai para a saida continua sendo d_obs$casos (bruto).
+  k_mm              <- fc_janela_mm(geo$nivel)
+  d_fit             <- fc_corte_treino(d_obs, n_recentes, k_mm = k_mm)   # ver utils_forecast.R
 
   # -- horizonte -------------------------------------------------------------
   # Padrao (horizon = NULL): conta as semanas do CORTE DE TREINO ate a SE 26
@@ -192,7 +195,9 @@ get_dengue_forecast <- function(location_id   = NULL,
     if (identical(geo$nivel, "brasil")) {
       agg_path <- file.path(models_dir, "agg_ride_df.rds")
       agg <- fc_ler_rds_memo(agg_path)
-      if (!is.null(agg) && identical(agg$n_treino %||% NA_integer_, nrow(d_fit))) {
+      # k_mm: fits antigos (serie bruta, sem k_mm gravado) nao servem mais.
+      if (!is.null(agg) && identical(agg$n_treino %||% NA_integer_, nrow(d_fit)) &&
+          identical(agg$k_mm, k_mm) && identical(agg$versao, FC_VERSAO_MODELOS)) {
         # compat: formato antigo guardava $m1/$m2; novo guarda $modelos (por chave)
         cache <- agg$modelos %||% list(arima = agg$m1, gam = agg$m2)
       }
@@ -200,7 +205,8 @@ get_dengue_forecast <- function(location_id   = NULL,
       cuts_path <- file.path(models_dir, "cuts_cache.rds")
       cuts <- fc_ler_rds_memo(cuts_path)
       entry <- cuts[[fc_cache_key(geo)]]
-      if (!is.null(entry) && identical(entry$n_treino, nrow(d_fit))) {
+      if (!is.null(entry) && identical(entry$n_treino, nrow(d_fit)) &&
+          identical(entry$k_mm, k_mm) && identical(entry$versao, FC_VERSAO_MODELOS)) {
         cache <- entry$modelos
       }
     }

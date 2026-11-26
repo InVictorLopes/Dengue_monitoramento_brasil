@@ -12,6 +12,11 @@
 #
 # REGRA DE NEGOCIO do canal (estrita): EXCLUSIVAMENTE quartis - faixa inferior
 # Q1..Q2, faixa superior Q2..Q3, linha central Q2. Nenhuma outra estatistica.
+# Os quartis sao calculados sobre a incidencia SUAVIZADA por media movel
+# centrada (zoo), para nao herdar o artefato do recesso de fim de ano (SE 52
+# baixa / SE 01 alta). Janela fixa por nivel do recorte (MM_CANAL_POR_NIVEL):
+# 3 semanas para Brasil e estado, 5 para municipio (serie menor, mais ruidosa).
+# A curva da temporada NAO e suavizada.
 #
 # ---------------------------------------------------------------------------
 # CAMADA DE PREVISAO. Backend isolado em forecasting/ (ver README-FORECAST.md),
@@ -43,6 +48,17 @@ MIN_ANOS_REFERENCIA <- 3L
 # Temporadas anteriores que formam o canal endemico (era um slider; virou
 # constante para enxugar o painel). Antigo default = 5.
 N_TEMPORADAS_REFERENCIA <- 5L
+
+# Janela (semanas) da media movel CENTRADA aplicada ao canal endemico
+# (Q1/Q2/Q3), por nivel do recorte geografico (geo()$nivel). Municipio usa
+# janela maior: poucos casos por semana, serie bem mais ruidosa.
+MM_CANAL_POR_NIVEL <- c(brasil = 3L, uf = 3L, municipio = 5L)
+
+# Grafico de ZOOM ao lado do diagrama: as ultimas semanas em detalhe - a
+# ultima SE observada, as N_SE_ZOOM_ANTES anteriores e 1 semana alem do
+# nowcast (so a previsao cobre essa). Em ordem CRONOLOGICA: perto da virada
+# da temporada (SE 27) o recorte atravessa para a temporada anterior.
+N_SE_ZOOM_ANTES <- 5L
 
 # Canal endemico na paleta comum (PALETA_DENGUE, em global.R): faixas em azul
 # claro (referencia historica, recua), mediana em azul escuro e a temporada em
@@ -194,6 +210,11 @@ mod_diagrama_controle_saida <- function(id, height = "440px") {
   echarts4r::echarts4rOutput(shiny::NS(id)("grafico"), height = height)
 }
 
+#' Grafico de zoom das ultimas semanas (ver N_SE_ZOOM_ANTES).
+mod_diagrama_controle_zoom_saida <- function(id, height = "440px") {
+  echarts4r::echarts4rOutput(shiny::NS(id)("zoom"), height = height)
+}
+
 
 # ------------------------------------------------------------------ server ----
 mod_diagrama_controle_server <- function(id, serie_semanal, geo) {
@@ -210,12 +231,19 @@ mod_diagrama_controle_server <- function(id, serie_semanal, geo) {
 
     mostrar_nowcast <- shiny::reactive(isTRUE(input$nowcast))
 
+    # Janela da media movel do canal, conforme o nivel do recorte.
+    janela_mm <- shiny::reactive({
+      k <- unname(MM_CANAL_POR_NIVEL[geo()$nivel %||% "brasil"])
+      if (length(k) != 1L || is.na(k)) 3L else k
+    })
+
     # -- serie semanal do recorte, restrita as temporadas necessarias -------
     serie <- shiny::reactive({
       anos_temporada <- c(anos_referencia(), ano_analise())
       shiny::req(length(anos_temporada) > 0)
 
-      d <- serie_semanal()[, c("se", "casos", "casos_est", "pop")]
+      d <- serie_semanal()[, c("data_ini_se", "se", "casos", "casos_est", "pop")]
+      d <- d[order(d$data_ini_se), , drop = FALSE]
       d$se     <- as.integer(d$se)
       d$ano    <- d$se %/% 100L
       d$semana <- d$se %%  100L
@@ -223,10 +251,20 @@ mod_diagrama_controle_server <- function(id, serie_semanal, geo) {
       d$inc         <- dplyr::if_else(d$pop > 0, as.numeric(d$casos)     / d$pop * 1e5, NA_real_)
       d$inc_nowcast <- dplyr::if_else(d$pop > 0, as.numeric(d$casos_est) / d$pop * 1e5, NA_real_)
 
+      # CANAL SUAVIZADO (zoo): media movel CENTRADA de janela_mm() semanas,
+      # calculada na serie CRONOLOGICA COMPLETA, antes de recortar temporadas
+      # e de fundir a SE 53 - assim a janela atravessa a virada 52 -> 53 -> 01
+      # e a de temporada (26 -> 27) sem buracos. O canal e historico, entao a
+      # janela centrada nao atrasa nada - e tira o artefato do recesso de fim
+      # de ano (SE 52 sub-notificada, SE 01 com o represamento), que a mediana
+      # herdava como um "buraco" na SE 52 seguido de salto na SE 01.
+      # A curva da temporada (inc, inc_nowcast) fica com o valor real.
+      d$inc_canal <- zoo::rollmean(d$inc, k = janela_mm(), fill = NA, align = "center")
+
       d <- d[d$semana >= 1L & d$semana <= 53L, , drop = FALSE]
       d$ano_san <- ano_sanitario(d$ano, d$semana)
       d <- d[d$ano_san %in% anos_temporada, , drop = FALSE]
-      dobrar_semana_53(d, c("inc", "inc_nowcast"))
+      dobrar_semana_53(d, c("inc", "inc_nowcast", "inc_canal"))
     })
 
     # -- canal endemico: EXCLUSIVAMENTE Q1, Q2, Q3 --------------------------
@@ -235,13 +273,13 @@ mod_diagrama_controle_server <- function(id, serie_semanal, geo) {
       ref <- d[d$ano_san %in% anos_referencia(), , drop = FALSE]
       shiny::req(nrow(ref) > 0)
       ref |>
-        dplyr::filter(!is.na(inc)) |>
+        dplyr::filter(!is.na(inc_canal)) |>
         dplyr::group_by(semana) |>
         dplyr::summarise(
           n_anos = dplyr::n(),
-          q1 = stats::quantile(inc, 0.25, na.rm = TRUE, names = FALSE),
-          q2 = stats::quantile(inc, 0.50, na.rm = TRUE, names = FALSE),
-          q3 = stats::quantile(inc, 0.75, na.rm = TRUE, names = FALSE),
+          q1 = stats::quantile(inc_canal, 0.25, na.rm = TRUE, names = FALSE),
+          q2 = stats::quantile(inc_canal, 0.50, na.rm = TRUE, names = FALSE),
+          q3 = stats::quantile(inc_canal, 0.75, na.rm = TRUE, names = FALSE),
           .groups = "drop"
         ) |>
         dplyr::mutate(dplyr::across(
@@ -374,6 +412,81 @@ mod_diagrama_controle_server <- function(id, serie_semanal, geo) {
         )
     })
 
+    # -- linhas de previsao marcadas no painel (diagrama e zoom) ----------
+    linhas_previsao_sel <- shiny::reactive({
+      cat_prev <- diag_catalogo_previsao()
+      if (!isTRUE(FORECAST_DISPONIVEL) || !length(cat_prev)) return(character(0))
+      sel <- c(input$prev_ens,
+               unlist(lapply(names(FORECAST_CLASSES),
+                             function(cl) input[[paste0("prev_mod_", cl)]])))
+      intersect(sel, names(cat_prev))
+    })
+
+    # -- zoom: N_SE_ZOOM_ANTES SE antes da ultima observada + 1 apos o nowcast --
+    # Uma linha por semana em ordem cronologica (atravessa a virada da
+    # temporada). Canal por numero de semana, das mesmas temporadas de
+    # referencia do diagrama; previsao casada por data de inicio da SE.
+    dados_zoom <- shiny::reactive({
+      alvo <- ano_analise()
+      d <- serie()
+      d <- d[d$ano_san %in% c(alvo - 1L, alvo), , drop = FALSE]
+      d <- d[order(d$data_ini_se), , drop = FALSE]
+
+      obs <- which(d$ano_san == alvo & !is.na(d$inc))
+      shiny::validate(shiny::need(length(obs) > 0, "Sem semanas observadas nesta temporada."))
+      anc <- max(obs)                                     # ultima SE observada
+      now <- which(d$ano_san == alvo & !is.na(d$inc_nowcast))
+      fim <- max(anc, if (length(now)) max(now) else anc) # ultima SE com nowcast
+      z <- d[seq(max(1L, anc - N_SE_ZOOM_ANTES), fim),
+             c("data_ini_se", "ano", "semana", "inc", "inc_nowcast"), drop = FALSE]
+      z$ultima_obs <- z$data_ini_se == d$data_ini_se[anc]
+
+      chaves <- names(diag_catalogo_previsao())
+      fc  <- previsao()
+      fcp <- if (!is.null(fc) && nrow(fc) > 0) fc[fc$Tipo == "previsto" & fc$Pop > 0, , drop = FALSE] else NULL
+      if (!is.null(fcp) && !nrow(fcp)) fcp <- NULL
+
+      # +1 semana apos o nowcast: nao existe na serie observada, so na previsao.
+      prox <- z$data_ini_se[nrow(z)] + 7L
+      if (!is.null(fcp) && any(fcp$Data_SE == prox)) {
+        r <- fcp[fcp$Data_SE == prox, , drop = FALSE][1, ]
+        z <- rbind(z, data.frame(data_ini_se = prox, ano = r$SE %/% 100L, semana = r$Semana_Epi,
+                                 inc = NA_real_, inc_nowcast = NA_real_, ultima_obs = FALSE))
+      }
+
+      z <- dplyr::left_join(z, canal()[, c("semana", "q1", "q2", "q3", "n_anos")], by = "semana")
+
+      for (ch in chaves) z[[paste0("inc_", ch)]] <- NA_real_
+      z$inc_lo <- NA_real_
+      z$inc_hi <- NA_real_
+      if (!is.null(fcp)) {
+        idx <- match(z$data_ini_se, fcp$Data_SE)
+        k   <- 1e5 / fcp$Pop[idx]                         # NA onde nao ha previsao
+        for (ch in chaves) {
+          cp <- diag_col_ponto(ch)
+          if (cp %in% names(fcp)) z[[paste0("inc_", ch)]] <- fcp[[cp]][idx] * k
+        }
+        # IP so nas primeiras FC_HORIZON_DEFAULT semanas previstas, como no diagrama.
+        if (all(c("Limite_Inferior", "Limite_Superior") %in% names(fcp))) {
+          banda <- z$data_ini_se %in% utils::head(sort(fcp$Data_SE), FC_HORIZON_DEFAULT)
+          z$inc_lo[banda] <- (fcp$Limite_Inferior[idx] * k)[banda]
+          z$inc_hi[banda] <- (fcp$Limite_Superior[idx] * k)[banda]
+        }
+      }
+
+      z |>
+        dplyr::mutate(
+          faixa_base         = q1,
+          amplitude_inferior = dplyr::if_else(!is.na(q1) & !is.na(q2), pmax(q2 - q1, 0), NA_real_),
+          amplitude_superior = dplyr::if_else(!is.na(q2) & !is.na(q3), pmax(q3 - q2, 0), NA_real_),
+          faixa_ic_base      = inc_lo,
+          faixa_ic_amp       = dplyr::if_else(!is.na(inc_hi) & !is.na(inc_lo), pmax(inc_hi - inc_lo, 0), NA_real_),
+          dplyr::across(dplyr::where(~ is.double(.x) && !inherits(.x, "Date")), ~ round(.x, 2)),
+          # categoria "SE|ano" - o formatter do eixo quebra em duas linhas
+          rotulo = sprintf("%02d|%d", as.integer(semana), as.integer(ano))
+        )
+    })
+
     # -- notas ----------------------------------------------------------
     output$nota_referencia <- shiny::renderUI({
       anos <- anos_referencia()
@@ -387,6 +500,8 @@ mod_diagrama_controle_server <- function(id, serie_semanal, geo) {
         } else "—",
         shiny::tags$br(),
         sprintf("%d temporada(s) no canal", length(anos)),
+        shiny::tags$br(),
+        sprintf("Canal: média móvel centrada de %d semanas", janela_mm()),
         if (curtas > 0) shiny::tagList(
           shiny::tags$br(),
           shiny::tags$span(class = "text-warning",
@@ -610,6 +725,161 @@ mod_diagrama_controle_server <- function(id, serie_semanal, geo) {
         echarts4r::e_grid(left = 70, right = 24, top = 24, bottom = 88) |>
         echarts4r::e_tooltip(trigger = "axis", formatter = js_tooltip) |>
         echarts4r::e_toolbox_feature("saveAsImage", title = "Salvar imagem") |>
+        echarts4r::e_text_style(fontFamily = FONTE_GRAFICO)
+    })
+
+    # -- grafico de zoom (ultimas semanas) ----------------------------------
+    # Mesmas cores/estilos do diagrama; pontos marcados (sao poucas semanas) e
+    # eixo Y ajustado aos valores (scale = TRUE), para ser de fato um "zoom".
+    output$zoom <- echarts4r::renderEcharts4r({
+      z <- dados_zoom()
+      shiny::req(nrow(z) > 0)
+
+      cat_prev  <- diag_catalogo_previsao()
+      sel       <- linhas_previsao_sel()
+      com_now   <- isTRUE(mostrar_nowcast()) && any(!is.na(z$inc_nowcast))
+      tem_banda <- ("global" %in% sel) && any(!is.na(z$faixa_ic_amp))
+      i_ultima  <- which(z$ultima_obs)[1] - 1L          # indice 0-based no eixo
+
+      js_eixo_x <- htmlwidgets::JS(
+        "function(v){var p=String(v).split('|');return '{se|SE '+p[0]+'}\\n{yr|'+p[1]+'}';}"
+      )
+
+      tab_cols  <- intersect(c("rotulo", "q1", "q2", "q3", "inc", "inc_nowcast", "inc_global",
+                               "inc_lo", "inc_hi"), names(z))
+      tabela_js <- jsonlite::toJSON(z[, tab_cols], dataframe = "rows", na = "null",
+                                    auto_unbox = TRUE, digits = 2)
+      js_tooltip <- htmlwidgets::JS(sprintf(
+        "function(params){
+           var tab = %s;
+           if (!params || !params.length) return '';
+           var r = tab[params[0].dataIndex];
+           if (!r) return '';
+           function f(v){return (v===null||v===undefined)?'—':v.toLocaleString('pt-BR',{minimumFractionDigits:1,maximumFractionDigits:1});}
+           var p = r.rotulo.split('|');
+           var out = '<b>SE ' + p[0] + '/' + p[1] + '</b>';
+           if (r.inc !== null) out += '<br/>Notificado: <b>' + f(r.inc) + '</b>';
+           if (r.inc_nowcast !== null) out += '<br/><span style=\"color:%s\">Nowcast: <b>' + f(r.inc_nowcast) + '</b></span>';
+           if (r.inc_global !== null && r.inc_global !== undefined) {
+             out += '<br/><span style=\"color:%s\">Previsão (Ensemble global): <b>' + f(r.inc_global) + '</b></span>';
+             if (r.inc_lo !== null && r.inc_hi !== null)
+               out += '<br/><span style=\"opacity:.7\">IP 80%%: ' + f(r.inc_lo) + ' – ' + f(r.inc_hi) + '</span>';
+           }
+           if (r.q2 !== null) out += '<hr style=\"margin:4px 0;opacity:.3\"/><span style=\"opacity:.75\">Q3 ' +
+             f(r.q3) + ' · Mediana ' + f(r.q2) + ' · Q1 ' + f(r.q1) + '</span>';
+           return out;
+         }",
+        tabela_js, COR_NOWCAST, COR_PREV_GLOBAL
+      ))
+
+      g <- z |>
+        echarts4r::e_charts(rotulo) |>
+        echarts4r::e_area(
+          faixa_base, name = "faixa_base", stack = "canal", symbol = "none",
+          silent = TRUE, legend = FALSE,
+          lineStyle = list(color = "transparent", opacity = 0, width = 0),
+          areaStyle = list(color = "transparent", opacity = 0),
+          itemStyle = list(color = "transparent", opacity = 0),
+          emphasis  = list(disabled = TRUE), tooltip = list(show = FALSE)
+        ) |>
+        echarts4r::e_area(
+          amplitude_inferior, name = "Limite inferior", stack = "canal",
+          symbol = "none", silent = TRUE, lineStyle = list(opacity = 0),
+          areaStyle = list(color = COR_LIMITE_INFERIOR, opacity = 1),
+          itemStyle = list(color = COR_LIMITE_INFERIOR)
+        ) |>
+        echarts4r::e_area(
+          amplitude_superior, name = "Limite superior", stack = "canal",
+          symbol = "none", silent = TRUE, lineStyle = list(opacity = 0),
+          areaStyle = list(color = COR_LIMITE_SUPERIOR, opacity = 1),
+          itemStyle = list(color = COR_LIMITE_SUPERIOR)
+        ) |>
+        echarts4r::e_line(
+          q2, name = "Mediana (Q2)", symbol = "none",
+          lineStyle = list(color = COR_MEDIANA, width = 1.2),
+          itemStyle = list(color = COR_MEDIANA)
+        ) |>
+        echarts4r::e_line(
+          inc, name = "Notificado", symbol = "circle", symbolSize = 7,
+          lineStyle = list(color = COR_ATUAL, width = 2.4),
+          itemStyle = list(color = COR_ATUAL), connectNulls = FALSE
+        )
+      if (!is.na(i_ultima)) {
+        g <- g |>
+          echarts4r::e_mark_line(
+            serie = "Notificado", data = list(xAxis = i_ultima),
+            title = "última SE", title_position = "end",
+            symbol = "none", silent = TRUE,
+            lineStyle = list(color = PALETA_DENGUE[["sub"]], type = "dashed", width = 1)
+          )
+      }
+      if (com_now) {
+        g <- g |>
+          echarts4r::e_line(
+            inc_nowcast, name = "Nowcast", symbol = "circle", symbolSize = 5,
+            lineStyle = list(color = COR_NOWCAST, width = 2, type = "dotted"),
+            itemStyle = list(color = COR_NOWCAST), connectNulls = FALSE
+          )
+      }
+      if (tem_banda) {
+        g <- g |>
+          echarts4r::e_area(
+            faixa_ic_base, name = "faixa_ic_base", stack = "ic_prev", symbol = "none",
+            silent = TRUE, legend = FALSE, lineStyle = list(opacity = 0),
+            areaStyle = list(color = "transparent", opacity = 0),
+            itemStyle = list(color = "transparent"), emphasis = list(disabled = TRUE),
+            tooltip = list(show = FALSE)
+          ) |>
+          echarts4r::e_area(
+            faixa_ic_amp, name = "IP 80%", stack = "ic_prev", symbol = "none",
+            silent = TRUE, lineStyle = list(opacity = 0),
+            itemStyle = list(color = cor_alpha(COR_PREV_GLOBAL, 0.12))
+          )
+      }
+      for (ch in names(cat_prev)) {
+        if (!(ch %in% sel)) next
+        cc <- paste0("inc_", ch)
+        if (!(cc %in% names(z)) || !any(!is.na(z[[cc]]))) next
+        spec <- cat_prev[[ch]]
+        g <- echarts4r::e_line_(
+          g, cc, name = sub("^Previsão — ", "", spec$nome),
+          symbol = "circle", symbolSize = if (identical(ch, "global")) 6 else 4,
+          lineStyle = list(color = spec$cor, width = spec$w, type = "dashed"),
+          itemStyle = list(color = spec$cor), connectNulls = TRUE
+        )
+      }
+
+      g |>
+        # O nome "Ultimas semanas" ja esta na aba (Evolucao temporal); aqui
+        # fica so a linha explicando o recorte.
+        echarts4r::e_title(
+          text = sprintf("%d SE antes da última observada + 1 após o nowcast · incidência por 100 mil",
+                         N_SE_ZOOM_ANTES),
+          left = "center", top = 4,
+          textStyle = list(fontSize = 11, fontWeight = "normal",
+                           color = PALETA_DENGUE[["sub"]])
+        ) |>
+        echarts4r::e_x_axis(
+          boundaryGap = FALSE,
+          axisLabel = list(
+            interval = 0, formatter = js_eixo_x, lineHeight = 15,
+            rich = list(se = list(fontSize = 11),
+                        yr = list(fontSize = 9, color = PALETA_DENGUE[["sub"]],
+                                  padding = list(3, 0, 0, 0)))
+          )
+        ) |>
+        # Sem nome no eixo Y (unidade no titulo). Legenda compacta logo abaixo
+        # do titulo; as series auxiliares do empilhamento (faixa_base,
+        # faixa_ic_base) ja saem dela via legend = FALSE. type = "scroll": se
+        # muitas previsoes estiverem marcadas, rola em vez de quebrar linha.
+        echarts4r::e_y_axis(scale = TRUE) |>
+        echarts4r::e_legend(
+          type = "scroll", top = 22, left = "center",
+          itemWidth = 14, itemHeight = 8, itemGap = 10,
+          textStyle = list(fontSize = 10)
+        ) |>
+        echarts4r::e_grid(left = 44, right = 16, top = 68, bottom = 40) |>
+        echarts4r::e_tooltip(trigger = "axis", formatter = js_tooltip) |>
         echarts4r::e_text_style(fontFamily = FONTE_GRAFICO)
     })
   })

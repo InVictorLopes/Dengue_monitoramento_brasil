@@ -74,7 +74,8 @@ message(sprintf("\n== 2. Backtest de origem rolante (%d origens, h = %d) ==",
 .warn_tally <- new.env(parent = emptyenv())
 bt <- withCallingHandlers(
   fc_backtest(d, h = FC_HORIZON_DEFAULT, n_origens = N_ORIGENS,
-              min_treino = MIN_TREINO, verbose = TRUE),
+              min_treino = MIN_TREINO, verbose = TRUE,
+              k_mm = fc_janela_mm(geo$nivel)),
   warning = function(w) {
     msg <- conditionMessage(w)
     .warn_tally[[msg]] <- (.warn_tally[[msg]] %||% 0L) + 1L
@@ -125,8 +126,8 @@ modelos_cache <- names(Filter(function(m) isTRUE(m$cacheavel), FC_MODELOS))
 #' Ajusta os modelos `cacheavel` no corte de treino de `d_serie` e devolve os
 #' fits + o numero de linhas usado (guardado como `n_treino` no artefato -
 #' e o que get_dengue_forecast() compara pra decidir se o cache ainda vale).
-.fc_ajustar_cacheaveis <- function(d_serie) {
-  d_fit <- fc_corte_treino(d_serie)
+.fc_ajustar_cacheaveis <- function(d_serie, k_mm) {
+  d_fit <- fc_corte_treino(d_serie, k_mm = k_mm)   # ja suavizado (fc_suavizar)
   fits <- withCallingHandlers(
     stats::setNames(lapply(modelos_cache, function(k)
       tryCatch(FC_MODELOS[[k]]$fit(d_fit), error = function(e) {
@@ -138,10 +139,11 @@ modelos_cache <- names(Filter(function(m) isTRUE(m$cacheavel), FC_MODELOS))
       invokeRestart("muffleWarning")
     }
   )
-  list(modelos = fits[!vapply(fits, is.null, logical(1))], n_treino = nrow(d_fit))
+  list(modelos = fits[!vapply(fits, is.null, logical(1))], n_treino = nrow(d_fit), k_mm = k_mm,
+       versao = FC_VERSAO_MODELOS)
 }
 
-ag <- .fc_ajustar_cacheaveis(d)
+ag <- .fc_ajustar_cacheaveis(d, fc_janela_mm(geo$nivel))
 if (length(ls(.tally2))) {
   message("   avisos (benignos) no reajuste final:")
   for (m in ls(.tally2)) message(sprintf("     %2dx  %s", .tally2[[m]], m))
@@ -153,6 +155,8 @@ saveRDS(
   list(
     modelos = ag$modelos,          # named: arima/sarima/gam/rf -> objeto de fit
     n_treino = ag$n_treino,        # linhas do corte de treino (ver fc_corte_treino())
+    k_mm     = ag$k_mm,            # janela da media movel do alvo (get_forecast compara)
+    versao   = FC_VERSAO_MODELOS,  # idem (ver utils_forecast.R)
     series  = d, geo = geo,
     parquet_fingerprint = fp,
     created_at = Sys.time()
@@ -194,8 +198,9 @@ ajustar_recorte <- function(loc, rotulo) {
             " semanas) - pulado, get_dengue_forecast() reajusta ao vivo se pedido.")
     return(invisible())
   }
-  ag_g <- .fc_ajustar_cacheaveis(d_g)
-  cuts_cache[[fc_cache_key(g)]] <<- list(modelos = ag_g$modelos, n_treino = ag_g$n_treino)
+  ag_g <- .fc_ajustar_cacheaveis(d_g, fc_janela_mm(g$nivel))
+  cuts_cache[[fc_cache_key(g)]] <<- list(modelos = ag_g$modelos, n_treino = ag_g$n_treino,
+                                         k_mm = ag_g$k_mm, versao = FC_VERSAO_MODELOS)
   message(sprintf("   %s (n_treino = %d): %s", rotulo, ag_g$n_treino,
                   paste(names(ag_g$modelos), collapse = ", ")))
 }
@@ -223,6 +228,7 @@ cfg <- list(
   fourier_K           = FC_FOURIER_K,
   lag_steps           = FC_LAG,
   pi_level            = FC_PI_LEVEL,
+  mm_por_nivel        = FC_MM_POR_NIVEL,      # media movel centrada do alvo
   classes             = FC_CLASSES,
   modelos             = lapply(FC_MODELOS, function(m) list(rotulo = m$rotulo, classe = m$classe)),
   weights             = pesos,                # list(modelo=, classe=)

@@ -60,8 +60,9 @@ valor.
   temporada (`Ano_Sanitario`, `Temporada` no formato `2024/2025`) e ordenável no
   eixo SE 27 → SE 26. A sazonalidade dos modelos é anual (período 52), então o
   ciclo de transmissão é aprendido inteiro, sem corte no réveillon.
-- **SE 53**: dobrada nas semanas vizinhas (SE 52 / SE 1) da mesma temporada e do
-  mesmo tipo (observado/previsto), como em `global.R::dobrar_semana_53()`.
+- **SE 53**: fundida na SE 52 da mesma temporada e do mesmo tipo
+  (observado/previsto) pela média 52/53, sem tocar a SE 1, como em
+  `global.R::dobrar_semana_53()`.
 - **Separação de abas**: os pesos do ensemble e as métricas são calculados sobre
   a **RIDE-DF agregada** (série mais longa e estável — mesma lógica da aba
   "Análises", que ignora o recorte). A função de inferência então reaproveita

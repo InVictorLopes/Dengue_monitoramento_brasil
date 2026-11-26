@@ -110,6 +110,16 @@ bslib::page_navbar(
             full_screen = TRUE,
             title = shiny::tags$span(class = "fw-semibold", "Evolução temporal"),
 
+            # Primeira aba (aberta por padrao): zoom das ultimas semanas do
+            # diagrama de controle. O output pertence ao modulo "diagrama" (card
+            # mais abaixo) e segue as opcoes de previsao/nowcast de la.
+            bslib::nav_panel(
+              "Últimas semanas",
+              bslib::card_body(
+                class = "p-0",
+                mod_diagrama_controle_zoom_saida("diagrama", height = "300px")
+              )
+            ),
             bslib::nav_panel(
               "Série",
               bslib::card_body(
